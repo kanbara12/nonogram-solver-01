@@ -220,6 +220,102 @@ function dfs(puz, grid, work, budget, nodes, cell = -1) {
   return null;
 }
 
+// ---- v4: banded RRR (relaxed-reflect-reflect) fallback for large puzzles ----
+// Deterministic: seeded PRNG, fixed iteration budgets, no wall clock.
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const RRR = {
+  line: new Float64Array(70), out: new Float64Array(70),
+  E: new Float64Array(71), F: new Float64Array(71),
+  dp: new Float64Array(71 * 71), ch: new Uint8Array(71 * 71),
+  lo: new Int32Array(71), hi: new Int32Array(71),
+  x: new Float64Array(70 * 70), b: new Float64Array(70 * 70), a: new Float64Array(70 * 70),
+};
+function bandProject(xv, L, clue, out) {
+  const { E, F, dp, ch, lo, hi } = RRR;
+  const k = clue.length;
+  let total = 0;
+  for (let j = 0; j < k; j++) total += clue[j];
+  const bandW = L - (total + (k > 0 ? k - 1 : 0)) + 2;
+  let s = 0;
+  for (let j = 0; j <= k; j++) { lo[j] = j === 0 ? 0 : s + (j - 1); if (j < k) s += clue[j]; }
+  {
+    let suf = 0;
+    for (let j = k; j >= 0; j--) { hi[j] = j === k ? L : L - (suf + (k - j - 1)); if (j > 0) suf += clue[j - 1]; }
+  }
+  for (let i = 0; i < L; i++) { const v = xv[i]; E[i + 1] = E[i] + v * v; const d = 1 - v; F[i + 1] = F[i] + d * d; }
+  for (let i = 0; i <= hi[0]; i++) { dp[i] = E[i]; ch[i] = 0; }
+  for (let j = 1; j <= k; j++) {
+    const len = clue[j - 1], base = j * bandW, prev = (j - 1) * bandW, lj = lo[j], lprev = lo[j - 1];
+    for (let i = lj; i <= hi[j]; i++) {
+      let best = Infinity, c = 0;
+      if (i > lj) best = dp[base + (i - 1 - lj)] + xv[i - 1] * xv[i - 1];
+      const st = i - len;
+      if (st >= 0) {
+        let cc;
+        if (j === 1) cc = E[st] + (F[i] - F[st]);
+        else if (st >= 1) cc = dp[prev + (st - 1 - lprev)] + xv[st - 1] * xv[st - 1] + (F[i] - F[st]);
+        else cc = Infinity;
+        if (cc < best) { best = cc; c = 1; }
+      }
+      dp[base + (i - lj)] = best; ch[base + (i - lj)] = c;
+    }
+  }
+  for (let i = 0; i < L; i++) out[i] = 0;
+  let j = k, i = L;
+  while (j > 0) {
+    const lj = lo[j];
+    if (i < lj || i > hi[j]) { i--; continue; }
+    if (ch[j * bandW + (i - lj)] === 1) {
+      const len = clue[j - 1], st = i - len;
+      for (let t = st; t < i; t++) out[t] = 1;
+      i = j === 1 ? st : st - 1; j--;
+    } else i--;
+  }
+}
+// RRR: returns true if it found a verified solution and wrote it into grid (FIL/EMP).
+// On failure the grid is restored to its input contents.
+function rrrSolve(puz, grid, maxIter, seed) {
+  const { W, H, rows, cols } = puz;
+  RRR.used = 0;
+  const N = W * H;
+  const { line, out, x, b, a } = RRR;
+  const rnd = mulberry32(seed);
+  for (let i = 0; i < N; i++) x[i] = rnd();
+  const beta = 0.5;
+  const keep = grid.slice();
+  for (let it = 0; it < maxIter; it++) {
+    for (let cx = 0; cx < W; cx++) {
+      for (let y = 0; y < H; y++) line[y] = x[y * W + cx];
+      bandProject(line.subarray(0, H), H, cols[cx], out);
+      for (let y = 0; y < H; y++) b[y * W + cx] = out[y];
+    }
+    for (let y = 0; y < H; y++) {
+      for (let xx = 0; xx < W; xx++) line[xx] = 2 * b[y * W + xx] - x[y * W + xx];
+      bandProject(line.subarray(0, W), W, rows[y], out);
+      for (let xx = 0; xx < W; xx++) a[y * W + xx] = out[xx];
+    }
+    let same = true;
+    for (let i = 0; i < N; i++) if (a[i] !== b[i]) { same = false; break; }
+    if (same) {
+      RRR.used = it + 1;
+      for (let i = 0; i < N; i++) grid[i] = a[i] === 1 ? FIL : EMP;
+      if (verifyGrid(puz, grid)) return true;
+      grid.set(keep);
+      return false;
+    }
+    for (let i = 0; i < N; i++) x[i] += beta * (a[i] - b[i]);
+  }
+  RRR.used = maxIter;
+  return false;
+}
+
 function parsePuzzle(text) {
   const lines = text.trim().split('\n');
   const [W, H] = lines[0].split(' ').map(Number);
@@ -229,18 +325,39 @@ function parsePuzzle(text) {
   return { W, H, rows, cols };
 }
 
+let rrrLeft = 20000;
+let idx = 0;
 for (const id of readdirSync(I).sort()) {
   const puz = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
   const work = { n: 0 }, nodes = { n: 0 };
   const grid = new Int8Array(puz.W * puz.H);
   const N = puz.W * puz.H;
-  const probeCap = N > 2500 ? 20000 : 120000;
-  const dfsWork = N > 2500 ? 30000 : 120000;
-  const dfsNodes = N > 2500 ? 3000 : 20000;
-  const pr = probe(puz, grid, work, probeCap);
-  const sol = pr === 'solved' ? grid
-    : pr === 'contradiction' ? null
-    : dfs(puz, grid, { n: 0 }, { work: dfsWork, nodes: dfsNodes }, nodes);
+  idx++;
+  let sol = null;
+  if (N > 2500) {
+    // Big tier: exact probe+DFS measured futile here (probe fixes ~1 cell per
+    // 20k work; DFS explores ~85k nodes without solving). Go straight to RRR.
+    const pr0 = propagate(puz, grid, work, 1000000);
+    if (pr0 === 'solved') sol = grid;
+    else if (rrrLeft > 0) {
+      const it = Math.min(rrrLeft, 2000);
+      if (rrrSolve(puz, grid, it, 12345 + puz.W * 1000 + puz.H * 37 + idx)) sol = grid;
+      rrrLeft -= RRR.used;
+    }
+  } else {
+    const probeCap = 120000;
+    const dfsWork = 120000;
+    const dfsNodes = 20000;
+    const pr = probe(puz, grid, work, probeCap);
+    sol = pr === 'solved' ? grid
+      : pr === 'contradiction' ? null
+      : dfs(puz, grid, { n: 0 }, { work: dfsWork, nodes: dfsNodes }, nodes);
+    if (!sol && rrrLeft > 0) {
+      const it = Math.min(rrrLeft, 8000);
+      if (rrrSolve(puz, grid, it, 12345 + puz.W * 1000 + puz.H * 37 + idx)) sol = grid;
+      rrrLeft -= RRR.used;
+    }
+  }
   const out = [];
   for (let y = 0; y < puz.H; y++) {
     let s = '';
